@@ -1,0 +1,120 @@
+name: Deploy to EC2
+
+# Two stages:
+#   1. build  — build the arm64 image on a native ARM runner and push it to GHCR.
+#   2. deploy — SSH into the EC2 box and `docker compose pull && up` (no build on prod).
+on:
+  push:
+    tags:
+      - '*.*.*'          # deploy only when a version tag is pushed, e.g. 1.0.0
+  workflow_dispatch:  # plus manual runs
+
+concurrency:
+  group: deploy-portfolio-backend
+  cancel-in-progress: false
+
+env:
+  # ghcr.io/<owner>/<repo> — GHCR requires a lowercase path.
+  IMAGE: ghcr.io/${{ github.repository }}
+
+jobs:
+  build:
+    # Native arm64 runner (free for public repos) so the image matches the t4g box.
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:${{ github.ref_name }}
+            ${{ env.IMAGE }}:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: prd
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - name: Deploy over SSH
+        uses: appleboy/ssh-action@v1.2.0
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_ACTOR: ${{ github.actor }}
+          REPO: ${{ github.repository }}
+          GIT_REF: ${{ github.ref_name }}
+          IMAGE: ${{ env.IMAGE }}
+          IMAGE_TAG: ${{ github.ref_name }}
+          CORS_ALLOWED_ORIGINS: ${{ secrets.CORS_ALLOWED_ORIGINS }}
+        with:
+          host: ${{ secrets.EC2_HOST }}
+          username: ${{ secrets.EC2_USER }}
+          key: ${{ secrets.EC2_SSH_KEY }}
+          port: ${{ secrets.EC2_SSH_PORT || '22' }}
+          envs: GH_TOKEN,GH_ACTOR,REPO,GIT_REF,IMAGE,IMAGE_TAG,CORS_ALLOWED_ORIGINS
+          script: |
+            set -e
+            APP_DIR="$HOME/portfolio-backend"
+
+            echo "==> Ensuring prerequisites (git, docker)"
+            if ! command -v git >/dev/null 2>&1; then
+              sudo apt-get update -y && sudo apt-get install -y git
+            fi
+            if ! command -v docker >/dev/null 2>&1; then
+              curl -fsSL https://get.docker.com | sudo sh
+            fi
+
+            echo "==> Fetching deploy config at $GIT_REF"
+            rm -rf "$APP_DIR"
+            git clone --depth 1 --branch "$GIT_REF" \
+              "https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git" "$APP_DIR"
+            cd "$APP_DIR"
+
+            echo "==> Writing runtime config to .env"
+            {
+              echo "IMAGE=${IMAGE}"
+              echo "IMAGE_TAG=${IMAGE_TAG}"
+              echo "CORS_ALLOWED_ORIGINS=${CORS_ALLOWED_ORIGINS}"
+            } > .env
+            chmod 600 .env
+
+            echo "==> Logging in to GHCR"
+            echo "${GH_TOKEN}" | sudo docker login ghcr.io -u "${GH_ACTOR}" --password-stdin
+
+            echo "==> Pulling and starting containers"
+            sudo docker compose pull
+            sudo docker compose up -d --remove-orphans
+            sudo docker image prune -f
+            sudo docker logout ghcr.io || true
+
+            echo "==> Waiting for the app to report healthy"
+            for i in $(seq 1 40); do
+              if curl -fsS http://localhost:8081/actuator/health 2>/dev/null | grep -q '"status":"UP"'; then
+                echo "==> Deployment healthy"
+                exit 0
+              fi
+              sleep 3
+            done
+            echo "!! App did not become healthy in time; recent logs:"
+            sudo docker compose logs --tail=80 app
+            exit 1
