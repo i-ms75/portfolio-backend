@@ -2,6 +2,7 @@ package com.sudodev.portfolio.userinfo;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -22,8 +23,14 @@ public class UserInfoController {
 
     private static final Logger log = LoggerFactory.getLogger(UserInfoController.class);
 
-    // otpservice (port 8080) owns the SMTP config; we just call its email endpoint.
-    private final RestClient otpService = RestClient.create("http://localhost:8080");
+    // otpservice owns the SMTP config; we just call its email endpoint. Base URL comes
+    // from OTP_SERVICE_URL (in the container: http://host.docker.internal:8080),
+    // defaulting to localhost for local dev.
+    private final RestClient otpService;
+
+    public UserInfoController(@Value("${OTP_SERVICE_URL:http://localhost:8080}") String otpServiceUrl) {
+        this.otpService = RestClient.create(otpServiceUrl);
+    }
 
     @PostMapping
     public ResponseEntity<Void> getUserInfo(@RequestBody UserInfoRequest request) {
